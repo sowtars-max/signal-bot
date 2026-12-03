@@ -67,13 +67,25 @@ def save_state():
 
 # ---------------------------------------------------------------- telegram
 
+SESSION = requests.Session()
+_fails = 0
+
+
 def tg(method, **params):
-    try:
-        r = requests.post(API + method, json=params, timeout=40)
-        return r.json()
-    except Exception as e:
-        print("tg error", method, e, flush=True)
-        return {}
+    global SESSION, _fails
+    for attempt in range(3):
+        try:
+            r = SESSION.post(API + method, json=params, timeout=40,
+                             headers={"Connection": "close"})
+            _fails = 0
+            return r.json()
+        except Exception as e:
+            _fails += 1
+            print("tg error", method, attempt, e, flush=True)
+            SESSION.close()
+            SESSION = requests.Session()
+            time.sleep(min(30, 2 * _fails))
+    return {}
 
 
 def send(text, chat=None):
@@ -459,16 +471,24 @@ def main():
         print("BOT_TOKEN missing", flush=True)
         sys.exit(1)
     load_state()
-    tg("deleteWebhook")
+    me = tg("getMe")
+    print("getMe:", me.get("ok"), (me.get("result") or {}).get("username"), me.get("description"), flush=True)
+    print("deleteWebhook:", tg("deleteWebhook", drop_pending_updates=False), flush=True)
+    print("owner:", state.get("owner"), "signals:", len(state["signals"]), flush=True)
+    print("price test ARB:", last_price("ARB"), flush=True)
     last_check = 0
     while not STOP:
         if EXIT_AFTER and time.time() - START > EXIT_AFTER * 60:
             break
         r = tg("getUpdates", offset=state.get("offset", 0), timeout=10,
                allowed_updates=["message"])
+        if not r.get("ok", False):
+            print("getUpdates failed:", r, flush=True)
+            time.sleep(5)
         for u in r.get("result", []) or []:
             state["offset"] = u["update_id"] + 1
             if "message" in u:
+                print("update from", u["message"]["chat"]["id"], flush=True)
                 try:
                     handle(u["message"])
                 except Exception as e:
