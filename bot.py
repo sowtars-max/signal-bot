@@ -153,48 +153,108 @@ NUM = r"([0-9]*[.,]?[0-9]+)"
 FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫", "01234567890123456789.")
 
 
+SKIP_WORDS = {"LONG", "SHORT", "BUY", "SELL", "TP", "SL", "NOW", "ENTRY", "ENTRIES", "USDT", "PERP",
+              "LEV", "LEVERAGE", "X", "SIGNAL", "ID", "COIN", "PAIR", "SYMBOL", "DIRECTION", "TYPE",
+              "SWING", "SCALP", "PULLBACK", "BREAKOUT", "STRENGTH", "TARGET", "TARGETS", "STOP", "LOSS",
+              "TAKE", "PROFIT", "ZONE", "CROSS", "ISOLATED", "MARGIN", "FUTURES", "SPOT", "THE", "AND"}
+LABEL_TP = r"(?:take\s*profits?|targets?|tp\s*\d*|تارگت|هدف|حد\s*سود)"
+LABEL_SL = r"(?:stop\s*loss|stop|sl|استاپ|حد\s*ضرر)"
+LABEL_EN = r"(?:entry\s*zone|entries|entry|enter|buy\s*zone|sell\s*zone|نقطه\s*ورود|ورود)"
+
+
+def _nums(s):
+    """All numbers in s; '-' between numbers is a separator; 47,474.25 -> 47474.25."""
+    out = []
+    for m in re.finditer(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d*[.,]?\d+", s):
+        v = m.group(0)
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", v):
+            v = v.replace(",", "")
+        else:
+            v = v.replace(",", ".")
+        try:
+            out.append(float(v))
+        except ValueError:
+            pass
+    return out
+
+
+LABEL_OTHER = r"(?:leverage|lev|strength|direction|type|momentum|risk|ratio|signal\s*id|coin|pair|symbol|اهرم|لوریج)"
+_LABELS = [("tp", LABEL_TP), ("sl", LABEL_SL), ("en", LABEL_EN), ("other", LABEL_OTHER)]
+
+
+def _segments(low):
+    """{'tp': [...], 'sl': [...], 'en': [...]} -- numbers that follow each label, up to the next label."""
+    rx = re.compile("|".join(f"(?P<{k}>(?<![a-z]){p}(?![a-z]))" for k, p in _LABELS))
+    hits = list(rx.finditer(low))
+    out = {"tp": [], "sl": [], "en": []}
+    for i, m in enumerate(hits):
+        kind = m.lastgroup
+        if kind == "other":
+            continue
+        seg = low[m.end(): hits[i + 1].start() if i + 1 < len(hits) else len(low)]
+        seg_lines = seg.split("\n")
+        keep = [seg_lines[0]]
+        for ln in seg_lines[1:]:
+            stripped = re.sub(r"tp\s*\d+|^\s*\d+\s*[).\-:]", " ", ln)
+            if re.search(r"[a-z\u0600-\u06ff]", stripped):
+                break  # prose line ends the list
+            keep.append(ln)
+        if kind == "tp":
+            keep = [re.sub(r"^\s*\d+\s*[).:]\s+", " ", k) for k in keep]
+        out[kind] += _nums(" ".join(keep))
+    return out
+
+
 def parse_signal(text):
     t = text.translate(FA_DIGITS)
     low = t.lower()
+    lines = [l.strip() for l in low.splitlines() if l.strip()]
     side = None
-    if re.search(r"\b(long|buy)\b|لانگ|خرید", low):
+    m = re.search(r"(?:direction|side|جهت)\s*[:=\-]?\s*(long|short|buy|sell|لانگ|شورت)", low)
+    if m:
+        side = "long" if m.group(1) in ("long", "buy", "لانگ") else "short"
+    if not side and re.search(r"\b(long|buy)\b|لانگ|خرید", low):
         side = "long"
-    if re.search(r"\b(short|sell)\b|شورت|فروش", low):
-        side = "short" if side is None else side
+    if not side and re.search(r"\b(short|sell)\b|شورت|فروش", low):
+        side = "short"
     if not side:
         return None, "جهت معامله (LONG یا SHORT) پیدا نشد."
+
     sym = None
-    for w in re.findall(r"[A-Za-z0-9]{2,15}", t):
-        u = w.upper()
-        if u in ("LONG", "SHORT", "BUY", "SELL", "TP", "SL", "NOW", "ENTRY", "USDT", "PERP",
-                 "TP1", "TP2", "TP3", "TP4", "TP5", "LEV", "X"):
-            continue
-        if re.fullmatch(r"[0-9]+X?", u):
-            continue
-        sym = u.replace("USDT", "").replace("/", "")
-        if sym:
+    m = (re.search(r"(?:coin|pair|symbol|ارز|نماد)\s*[:=\-]?\s*#?\s*([a-z0-9]*[a-z][a-z0-9]*)", low)
+         or re.search(r"#\s*([a-z0-9]*[a-z][a-z0-9]{1,14})", low)
+         or re.search(r"\b([a-z0-9]{2,12})\s*/?\s*usdt\b", low))
+    if m and m.group(1).upper() not in SKIP_WORDS:
+        sym = m.group(1).upper()
+    if not sym:
+        for w in re.findall(r"[A-Za-z0-9]{2,15}", t):
+            u = w.upper()
+            if u in SKIP_WORDS or re.fullmatch(r"TP\d+|[0-9]+X?|X[0-9]+", u):
+                continue
+            sym = u
             break
+    if sym:
+        sym = re.sub(r"(USDT|PERP|/)+$", "", sym.replace("/", ""))
     if not sym:
         return None, "نماد ارز پیدا نشد."
 
-    def nums_after(pattern):
-        out = []
-        for m in re.finditer(pattern + r"[0-9]?\s*[:=\-]?\s*" + NUM, low):
-            out.append(float(m.group(1).replace(",", ".")))
-        return out
-
-    tps = nums_after(r"(?:tp|target|تارگت|هدف)")
-    sls = nums_after(r"(?:sl|stop|استاپ|حد\s*ضرر)")
-    entries = nums_after(r"(?:entry|ورود|enter|نقطه\s*ورود)")
+    seg = _segments(low)
+    tps, sls, entries = seg["tp"], seg["sl"], seg["en"]
     if not entries:
-        m = re.search(r"(?:long|short|buy|sell|لانگ|شورت)\s*[_:\-]?\s*" + NUM, low)
+        m = re.search(r"(?:long|short|buy|sell|لانگ|شورت)\s*[_:\-]?\s*([0-9]*[.,]?[0-9]+)", low)
         if m:
             entries = [float(m.group(1).replace(",", "."))]
     if not tps or not sls:
         return None, "حد سود (tp) یا حد ضرر (sl) پیدا نشد."
     sl = sls[0]
-    entry = entries[0] if entries else None
-    return {"symbol": sym, "side": side, "entry": entry, "tps": tps, "sl": sl}, None
+    # targets ordered from nearest to farthest
+    tps = sorted(set(tps), reverse=(side == "short"))
+    entry = None
+    if entries:
+        # entry range: use the edge nearest the targets (zone then extends to SL)
+        entry = max(entries) if side == "long" else min(entries)
+    return {"symbol": sym, "side": side, "entry": entry, "tps": tps, "sl": sl,
+            "entry_range": [min(entries), max(entries)] if len(entries) > 1 else None}, None
 
 
 # ---------------------------------------------------------------- logic
@@ -459,7 +519,7 @@ def handle(msg):
     save_state()
     lo, hi = zone(sig)
     send(f"👁 {sig_title(sig)} ثبت شد و زیر نظر است.\n"
-         f"ورود {fmt(sig['entry'])} | حد ضرر {fmt(sig['sl'])} | تارگت {', '.join(fmt(x) for x in sig['tps'])}\n"
+         f"ورود {(fmt(sig['entry_range'][0]) + ' - ' + fmt(sig['entry_range'][1])) if sig.get('entry_range') else fmt(sig['entry'])} | حد ضرر {fmt(sig['sl'])} | تارگت {', '.join(fmt(x) for x in sig['tps'])}\n"
          f"محدوده‌ی تأییدیه: {fmt(lo)} تا {fmt(hi)}\nقیمت الان: {fmt(price)}\n"
          f"هر تأییدیه‌ای در این محدوده ببینم فوری خبر می‌دهم، تا حد ضرر یا تارگت بخورد.")
 
